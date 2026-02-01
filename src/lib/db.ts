@@ -1,77 +1,136 @@
-import sqlite3 from 'sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-const DB_PATH = path.join(process.cwd(), 'data', 'prim-chat.db');
-let db: Database.Database | null = null;
+const DB_PATH = path.join(process.cwd(), 'data');
+const CONVERSATIONS_FILE = path.join(DB_PATH, 'conversations.json');
+const MESSAGES_FILE = path.join(DB_PATH, 'messages.json');
+
+export interface Conversation {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  archived_at?: string;
+  session_key: string;
+  message_count: number;
+  last_message_preview?: string;
+}
+
+export interface Message {
+  id: string;
+  conversation_id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  created_at: string;
+}
 
 function ensureDirectory() {
-  const dir = path.dirname(DB_PATH);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+  if (!fs.existsSync(DB_PATH)) {
+    fs.mkdirSync(DB_PATH, { recursive: true });
   }
 }
 
-function initialize(dbInstance: Database.Database) {
-  dbInstance.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-
-    CREATE TABLE IF NOT EXISTS conversations (
-      id TEXT PRIMARY KEY,
-      title TEXT NOT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      archived_at DATETIME,
-      session_key TEXT,
-      message_count INTEGER DEFAULT 0,
-      last_message_preview TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS messages (
-      id TEXT PRIMARY KEY,
-      conversation_id TEXT NOT NULL,
-      role TEXT NOT NULL,
-      content TEXT NOT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (conversation_id) REFERENCES conversations(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS summaries (
-      id TEXT PRIMARY KEY,
-      conversation_id TEXT NOT NULL,
-      message_range_start INTEGER,
-      message_range_end INTEGER,
-      content TEXT NOT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (conversation_id) REFERENCES conversations(id)
-    );
-
-    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-      content,
-      content='messages',
-      content_rowid='rowid'
-    );
-
-    CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-      INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-      INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.rowid, old.content);
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
-      INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.rowid, old.content);
-      INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
-    END;
-  `);
+function loadConversations(): Conversation[] {
+  ensureDirectory();
+  try {
+    if (!fs.existsSync(CONVERSATIONS_FILE)) return [];
+    const data = fs.readFileSync(CONVERSATIONS_FILE, 'utf8');
+    return JSON.parse(data);
+  } catch {
+    return [];
+  }
 }
 
-export function getDb() {
-  if (db) return db;
+function saveConversations(conversations: Conversation[]) {
   ensureDirectory();
-  db = new Database(DB_PATH);
-  initialize(db);
-  return db;
+  fs.writeFileSync(CONVERSATIONS_FILE, JSON.stringify(conversations, null, 2));
+}
+
+function loadMessages(): Message[] {
+  ensureDirectory();
+  try {
+    if (!fs.existsSync(MESSAGES_FILE)) return [];
+    const data = fs.readFileSync(MESSAGES_FILE, 'utf8');
+    return JSON.parse(data);
+  } catch {
+    return [];
+  }
+}
+
+function saveMessages(messages: Message[]) {
+  ensureDirectory();
+  fs.writeFileSync(MESSAGES_FILE, JSON.stringify(messages, null, 2));
+}
+
+// Database functions
+export function getConversations(): Conversation[] {
+  return loadConversations().filter(c => !c.archived_at);
+}
+
+export function getArchivedConversations(): Conversation[] {
+  return loadConversations().filter(c => c.archived_at);
+}
+
+export function createConversation(conversation: Omit<Conversation, 'id' | 'created_at' | 'updated_at'>): Conversation {
+  const conversations = loadConversations();
+  const newConversation: Conversation = {
+    ...conversation,
+    id: Date.now().toString(),
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+  conversations.push(newConversation);
+  saveConversations(conversations);
+  return newConversation;
+}
+
+export function updateConversation(id: string, updates: Partial<Conversation>): boolean {
+  const conversations = loadConversations();
+  const index = conversations.findIndex(c => c.id === id);
+  if (index === -1) return false;
+  
+  conversations[index] = {
+    ...conversations[index],
+    ...updates,
+    updated_at: new Date().toISOString(),
+  };
+  saveConversations(conversations);
+  return true;
+}
+
+export function getMessages(conversationId?: string): Message[] {
+  const messages = loadMessages();
+  if (!conversationId) return messages;
+  return messages.filter(m => m.conversation_id === conversationId);
+}
+
+export function addMessage(message: Omit<Message, 'id' | 'created_at'>): Message {
+  const messages = loadMessages();
+  const newMessage: Message = {
+    ...message,
+    id: Date.now().toString() + Math.random().toString(36).substr(2, 5),
+    created_at: new Date().toISOString(),
+  };
+  messages.push(newMessage);
+  saveMessages(messages);
+  
+  // Update conversation
+  const conversations = loadConversations();
+  const convIndex = conversations.findIndex(c => c.id === message.conversation_id);
+  if (convIndex !== -1) {
+    conversations[convIndex].message_count = messages.filter(m => m.conversation_id === message.conversation_id).length;
+    conversations[convIndex].last_message_preview = message.content.slice(0, 100);
+    conversations[convIndex].updated_at = new Date().toISOString();
+    saveConversations(conversations);
+  }
+  
+  return newMessage;
+}
+
+export function searchMessages(query: string): Message[] {
+  const messages = loadMessages();
+  const lowerQuery = query.toLowerCase();
+  return messages.filter(m => 
+    m.content.toLowerCase().includes(lowerQuery)
+  );
 }

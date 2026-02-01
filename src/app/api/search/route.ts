@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { searchMessages, getConversations, getArchivedConversations } from '@/lib/db';
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -7,23 +7,21 @@ export async function GET(request: Request) {
   if (!query) {
     return NextResponse.json([]);
   }
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT messages.id as id,
-              messages.conversation_id as conversationId,
-              conversations.title as conversationTitle,
-              messages.role as role,
-              messages.content as content,
-              messages.created_at as createdAt,
-              snippet(messages_fts, 0, '<mark>', '</mark>', '…', 12) as snippet
-       FROM messages_fts
-       JOIN messages ON messages_fts.rowid = messages.rowid
-       JOIN conversations ON conversations.id = messages.conversation_id
-       WHERE messages_fts MATCH ?
-       ORDER BY messages.created_at DESC
-       LIMIT 50`
-    )
-    .all(query);
-  return NextResponse.json(rows);
+
+  const messages = searchMessages(query);
+  const allConversations = [...getConversations(), ...getArchivedConversations()];
+
+  const results = messages.map(m => {
+    const conversation = allConversations.find(c => c.id === m.conversation_id);
+    return {
+      id: m.id,
+      conversationId: m.conversation_id,
+      conversationTitle: conversation?.title || 'Unknown',
+      role: m.role,
+      content: m.content,
+      createdAt: m.created_at,
+    };
+  });
+
+  return NextResponse.json(results.slice(0, 50));
 }
